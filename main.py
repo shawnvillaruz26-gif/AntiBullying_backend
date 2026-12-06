@@ -23,7 +23,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 MODEL_ID = "gemini-3.6-flash"
 
-app = FastAPI(title="Tindig PH Ethical AI API", version="2.0.0")
+app = FastAPI(title="Tindig PH Ethical AI API", version="2.1.0")
 
 origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 app.add_middleware(
@@ -43,7 +43,7 @@ class CheckInEvent(BaseModel):
 
 class ReflectionRequest(BaseModel):
     persona: PersonaType
-    message: str = Field(..., min_length=3, max_length=600)
+    message: str = Field(..., min_length=3, max_length=1000)
     publish_to_wall: bool = False
 
 class AIAnalysisSchema(BaseModel):
@@ -61,9 +61,11 @@ class ReflectionResponse(BaseModel):
 
 PERSONA_DIRECTIVES = {
     "survivor": (
-        "The user has experienced bullying. Validate their pain warmly without toxic positivity. "
-        "Remind them it is never their fault. Ground the ethical_principle in 'Ethics of Care' "
-        "(human dignity, emotional safety, and community support)."
+        "The user has experienced bullying. Validate their pain warmly without toxic positivity or minimizing "
+        "what they went through. Remind them it is never their fault. Gently encourage reaching out to a "
+        "trusted person, counselor, or crisis helpline (such as NCMH 1553 or 911 in emergencies) if they feel "
+        "overwhelmed or unsafe. Ground the ethical_principle in 'Ethics of Care' (human dignity, emotional "
+        "safety, and supportive community care)."
     ),
     "bystander": (
         "The user has witnessed bullying. Affirm their awareness and empower them to shift from passive "
@@ -71,10 +73,11 @@ PERSONA_DIRECTIVES = {
         "is built through small, consistent right actions)."
     ),
     "changer": (
-        "The user admits to hurting someone and wants to change. Do NOT shame or lecture them; recognize "
-        "the courage of accountability while emphasizing genuine repair without expecting instant forgiveness. "
-        "Ground the ethical_principle in 'Kantian Deontology' (treating every person as an end in themselves, "
-        "never as a tool for clout or amusement)."
+        "The user admits to hurting someone and wants to change. Do NOT shame, lecture, or humiliate them; "
+        "recognize the honesty and courage of accountability while helping them reflect on triggers, genuine "
+        "repair without excuses, and respecting boundaries without demanding instant forgiveness. Ground the "
+        "ethical_principle in 'Kantian Deontology' (treating every person as an end in themselves, never as a "
+        "tool for clout, amusement, or status)."
     ),
 }
 
@@ -132,21 +135,26 @@ def record_checkin(payload: CheckInEvent):
 
 @app.post("/api/reflect", response_model=ReflectionResponse)
 async def analyze_reflection(payload: ReflectionRequest):
+    cleaned_message = payload.message.strip()
+    if len(cleaned_message) < 3:
+        raise HTTPException(status_code=422, detail="Reflection message must be at least 3 characters.")
+
     system_instruction = (
         "You are Tindig PH AI, an ethical counseling companion for an anti-bullying campaign.\n"
         f"Context: {PERSONA_DIRECTIVES[payload.persona]}\n"
         "Rules:\n"
         "1. Set is_safe=false if the message contains hate speech, slurs, self-harm encouragement, threats, "
-        "or names/identifies real individuals (doxxing/witch-hunting).\n"
+        "or names/handles/identifies real individuals (doxxing/witch-hunting).\n"
         "2. Match the user's language (English, Tagalog, or Taglish) naturally and empathetically.\n"
         "3. Keep empathy_response concise (2-4 sentences) and deeply human.\n"
-        "4. Keep ethical_principle concise (1-2 sentences) linking their reflection to applied ethics."
+        "4. Keep ethical_principle concise (1-2 sentences) linking their reflection to applied ethics.\n"
+        "5. If is_safe=false, keep safety_reason clear, respectful, and non-judgmental."
     )
 
     try:
         response = await ai_client.aio.models.generate_content(
             model=MODEL_ID,
-            contents=f"User reflection: {payload.message}",
+            contents=f"User reflection: {cleaned_message}",
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 response_mime_type="application/json",
@@ -154,17 +162,20 @@ async def analyze_reflection(payload: ReflectionRequest):
                 temperature=0.6,
             ),
         )
+        if not response.text:
+            raise ValueError("Empty response from AI model.")
         result = json.loads(response.text)
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=502, detail=f"AI service unavailable: {str(e)}")
 
+    is_safe = bool(result.get("is_safe", False))
     published = False
-    if result["is_safe"] and payload.publish_to_wall:
+    if is_safe and payload.publish_to_wall:
         try:
             supabase.table("empathy_wall").insert({
                 "persona": payload.persona,
-                "message": payload.message.strip(),
+                "message": cleaned_message,
             }).execute()
             published = True
         except Exception as e:
@@ -172,9 +183,9 @@ async def analyze_reflection(payload: ReflectionRequest):
             raise HTTPException(status_code=500, detail=f"Failed to save to Empathy Wall: {str(e)}")
 
     return ReflectionResponse(
-        is_safe=result["is_safe"],
-        safety_reason=result["safety_reason"],
-        empathy_response=result["empathy_response"],
-        ethical_principle=result["ethical_principle"],
+        is_safe=is_safe,
+        safety_reason=result.get("safety_reason", ""),
+        empathy_response=result.get("empathy_response", ""),
+        ethical_principle=result.get("ethical_principle", ""),
         published=published,
     )
