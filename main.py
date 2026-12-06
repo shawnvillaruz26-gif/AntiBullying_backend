@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import traceback
 from typing import Literal
 from fastapi import FastAPI, HTTPException
@@ -23,7 +24,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 MODEL_ID = "gemini-3.6-flash"
 
-app = FastAPI(title="Tindig PH Ethical AI API", version="2.1.0")
+app = FastAPI(title="Tindig PH Ethical AI API", version="2.2.0")
 
 origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 app.add_middleware(
@@ -36,6 +37,15 @@ app.add_middleware(
 
 # --- Schemas ---
 PersonaType = Literal["survivor", "bystander", "changer"]
+LanguageType = Literal["en", "tl"]
+
+LOW_EFFORT_TEST_PATTERNS = (
+    r"^test(ing)?[.!?\s]*$",
+    r"^what\??$",
+    r"^asdf+$",
+    r"^qwerty+$",
+    r"^(hi|hello|hey|test123)[.!?\s]*$",
+)
 
 class CheckInEvent(BaseModel):
     knows_about_bullying: bool
@@ -45,6 +55,7 @@ class ReflectionRequest(BaseModel):
     persona: PersonaType
     message: str = Field(..., min_length=3, max_length=1000)
     publish_to_wall: bool = False
+    language: LanguageType = "en"
 
 class AIAnalysisSchema(BaseModel):
     is_safe: bool
@@ -80,6 +91,18 @@ PERSONA_DIRECTIVES = {
         "tool for clout, amusement, or status)."
     ),
 }
+
+def _is_low_effort_or_test(text: str) -> bool:
+    normalized = " ".join(text.strip().lower().split())
+    if len(normalized) < 3:
+        return True
+    if any(re.match(pattern, normalized, flags=re.IGNORECASE) for pattern in LOW_EFFORT_TEST_PATTERNS):
+        return True
+    # Reject single-word trivial inputs unless they are meaningful emotional words
+    words = [w for w in re.split(r"\s+", normalized) if w]
+    if len(words) == 1 and len(words[0]) <= 6:
+        return True
+    return False
 
 # --- Endpoints ---
 @app.get("/")
@@ -135,9 +158,26 @@ def record_checkin(payload: CheckInEvent):
 
 @app.post("/api/reflect", response_model=ReflectionResponse)
 async def analyze_reflection(payload: ReflectionRequest):
-    cleaned_message = payload.message.strip()
+    cleaned_message = " ".join(payload.message.strip().split())
     if len(cleaned_message) < 3:
         raise HTTPException(status_code=422, detail="Reflection message must be at least 3 characters.")
+
+    if _is_low_effort_or_test(cleaned_message):
+        if payload.language == "tl":
+            raise HTTPException(
+                status_code=422,
+                detail="Pakisulat ng mas kumpletong saloobin o pagninilay (hindi lang test o maikling salita) bago i-post.",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail="Please share a brief, genuine reflection rather than a test or single-word entry.",
+        )
+
+    lang_directive = (
+        "Respond in natural, warm, conversational Filipino (Tagalog) that feels empathetic and easy to read."
+        if payload.language == "tl"
+        else "Respond in warm, natural English (or match the user's language naturally if mixed)."
+    )
 
     system_instruction = (
         "You are Tindig PH AI, an ethical counseling companion for an anti-bullying campaign.\n"
@@ -145,7 +185,7 @@ async def analyze_reflection(payload: ReflectionRequest):
         "Rules:\n"
         "1. Set is_safe=false if the message contains hate speech, slurs, self-harm encouragement, threats, "
         "or names/handles/identifies real individuals (doxxing/witch-hunting).\n"
-        "2. Match the user's language (English, Tagalog, or Taglish) naturally and empathetically.\n"
+        f"2. {lang_directive}\n"
         "3. Keep empathy_response concise (2-4 sentences) and deeply human.\n"
         "4. Keep ethical_principle concise (1-2 sentences) linking their reflection to applied ethics.\n"
         "5. If is_safe=false, keep safety_reason clear, respectful, and non-judgmental."
